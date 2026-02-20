@@ -1,4 +1,10 @@
 #include <vector>
+#include <cstdlib>
+#include <cstdio>
+#include <cstdarg>
+#include <mutex>
+#include <unistd.h>
+#include <fcntl.h>
 #include "fp8_gemm_w8a8.h"
 #include "fp8_gemm_w8a16.h"
 #include "int4_gemm_w4a16.h"
@@ -7,6 +13,65 @@
 inline bool is_supported_fp8(at::ScalarType t) {
   return (t == at::ScalarType::Float8_e5m2) ||
          (t == at::ScalarType::Float8_e4m3fn);
+}
+
+static int open_matmul_log_fd() {
+  const char* log_env = std::getenv("VLLM_ONEDNN_MATMUL_LOG");
+  if (!log_env || log_env[0] == '\0') {
+    return -1;
+  }
+  const char* base_path = std::getenv("VLLM_ONEDNN_MATMUL_LOG_FILE");
+  if (!base_path || base_path[0] == '\0') {
+    base_path = "/tmp/onednn_matmul.log";
+  }
+  char path_buf[512];
+  const int pid = static_cast<int>(getpid());
+  std::snprintf(path_buf, sizeof(path_buf), "%s.%d", base_path, pid);
+  return ::open(path_buf, O_WRONLY | O_CREAT | O_APPEND, 0644);
+}
+
+static void log_matmul_line(const char* fmt, ...) {
+  int fd = open_matmul_log_fd();
+  if (fd < 0) {
+    return;
+  }
+  char buf[1024];
+  va_list args;
+  va_start(args, fmt);
+  int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+  if (n <= 0) {
+    ::close(fd);
+    return;
+  }
+
+  size_t to_write = static_cast<size_t>(n);
+  // Avoid writing the trailing '\0' and avoid reading beyond the formatted data.
+  if (to_write >= sizeof(buf)) {
+    to_write = sizeof(buf) - 1;
+  }
+  size_t off = 0;
+  while (off < to_write) {
+    ssize_t w = ::write(fd, buf + off, to_write - off);
+    if (w <= 0) {
+      break;
+    }
+    off += static_cast<size_t>(w);
+  }
+  ::close(fd);
+}
+
+static void log_matmul_env_once() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    const char* log_env = std::getenv("VLLM_ONEDNN_MATMUL_LOG");
+    const char* log_path = std::getenv("VLLM_ONEDNN_MATMUL_LOG_FILE");
+    log_matmul_line(
+        "[onednn_matmul] env VLLM_ONEDNN_MATMUL_LOG=%s VLLM_ONEDNN_MATMUL_LOG_FILE=%s pid=%d\n",
+        log_env ? log_env : "",
+        log_path ? log_path : "",
+        static_cast<int>(getpid()));
+  });
 }
 
 torch::Tensor check_and_create_output_tensor(
@@ -103,11 +168,32 @@ torch::Tensor int4_gemm_w4a16(
     const std::optional<torch::Tensor>& g_idx) {
   const at::DeviceGuard device_guard(A_.device());
 
+  const bool kLogMatmul = std::getenv("VLLM_ONEDNN_MATMUL_LOG") != nullptr;
+
   // For GPTQ with desc_act=True scenario
   auto A = g_idx.has_value() ? A_.index_select(-1, g_idx.value()) : A_;
   torch::Tensor result = check_and_create_output_tensor(A, B, A.scalar_type());
 
+  if (kLogMatmul) {
+    log_matmul_env_once();
+
+    const long m = static_cast<long>(A.size(A.dim() - 2));
+    const long n = static_cast<long>(B.size(1));
+    const long k = static_cast<long>(A.size(A.dim() - 1));
+    const int a_st = static_cast<int>(A.scalar_type());
+    const int b_st = static_cast<int>(B.scalar_type());
+    log_matmul_line(
+        "[onednn_matmul] w4a16 m=%ld n=%ld k=%ld group=%ld A_st=%d B_st=%d\n",
+        m,
+        n,
+        k,
+        static_cast<long>(group_size),
+        a_st,
+        b_st);
+  }
+
   oneDNN::dnnl_matmul_w4a16_int4(result, A, B, bias, B_scale, B_zp, group_size);
+
   return result;
 }
 
@@ -122,6 +208,7 @@ torch::Tensor int4_gemm_w4a8(
     const std::optional<torch::Tensor>& g_idx,
     const std::optional<torch::Tensor>& bias) {
   const at::DeviceGuard device_guard(A_.device());
+  const bool kLogMatmul = std::getenv("VLLM_ONEDNN_MATMUL_LOG") != nullptr;
 
   // Select indices if provided (for GPTQ with desc_act=True)
   const torch::Tensor& A =
@@ -139,8 +226,38 @@ torch::Tensor int4_gemm_w4a8(
 
   torch::Tensor result = check_and_create_output_tensor(A, B, torch::kHalf);
 
+  if (kLogMatmul) {
+    log_matmul_env_once();
+
+    // Log only scalar_type integers here to avoid any potential issues with
+    // string lifetimes/formatting in hot paths.
+    const long m = static_cast<long>(A.size(A.dim() - 2));
+    const long n = static_cast<long>(B.size(1));
+    const long k = static_cast<long>(A.size(A.dim() - 1));
+    const int a_st = static_cast<int>(A.scalar_type());
+    const int b_st = static_cast<int>(B.scalar_type());
+    const int as_st = static_cast<int>(A_scale.scalar_type());
+    const int bs_st = static_cast<int>(B_scale.scalar_type());
+
+    log_matmul_line(
+        "[onednn_matmul] w4a8 m=%ld n=%ld k=%ld group=%ld per_token=%d A_st=%d B_st=%d A_scale_st=%d B_scale_st=%d\n",
+        m,
+        n,
+        k,
+        static_cast<long>(group_size),
+        per_token_A ? 1 : 0,
+        a_st,
+        b_st,
+        as_st,
+        bs_st);
+  }
+
   oneDNN::dnnl_matmul_w4a8_int4(
       result, A, A_scale, A_zp, B, B_scale, B_zp, group_size, bias);
+
+  if (kLogMatmul) {
+    log_matmul_line("[onednn_matmul] w4a8 done\n");
+  }
 
   return result;
 }
